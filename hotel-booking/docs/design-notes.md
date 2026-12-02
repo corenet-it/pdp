@@ -239,3 +239,14 @@ sender after the store accepts the reservation. One worker waits for the mail
 server while the request returns. Queue capacity is eight waiting messages,
 plus one delivery in progress. See [the measured burst](queue-trace.md) and
 [ADR-004](adr-004-notification-concurrency.md).
+
+# P11 design notes
+
+- P10 baseline. The first POST returned `201`. Repeating it with the same
+  key returned `409` for Maya's own room, so the new regression test failed.
+- P11 result. A repeat with the same key and booking fields returns the
+  original `201` and body. PostgreSQL retains one reservation even when the
+  requests reach separate app instances concurrently.
+- Rollback check. A failure after inserting the reservation but before
+  committing leaves the key available to a later attempt. The database
+  tests cover fresh initialization and migration from the P10 schema.

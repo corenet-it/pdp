@@ -1,6 +1,6 @@
-# Hotel booking · P03–P10
+# Hotel booking · P03–P11
 
-P03–P10 materiallari asosida yig‘ilgan yakuniy Python loyihasi.
+P03–P11 materiallari asosida yig‘ilgan yakuniy Python loyihasi.
 Barcha joriy kod va hujjatlar shu papkada. Ishga tushirish uchun boshqa dars
 papkalariga murojaat qilinmaydi. Python 3.11 yoki yangiroq versiya kerak.
 
@@ -155,6 +155,25 @@ Benchmark tartibi va natija jadvali:
 
 Yakuniy tekshiruv: 16 ta Python testi va 3 ta import kontrakti — jami 19 ta
 yashil tekshiruv.
+
+## P11 · Safe booking retries
+
+Send one `Idempotency-Key` per new booking and reuse it with the same five
+booking fields on retries. A successful retry returns the original `201`
+and reservation ID. Reusing a committed key for different booking fields
+returns `422`. See [ADR-005](docs/adr-005-idempotent-booking.md).
+
+For an existing PostgreSQL volume that already has the P09 schema, apply
+the P11 migration after starting Compose. Fresh databases get the table
+through `db/init.sql`.
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U hotel -d hotel < db/p11-migration.sql
+```
+
+Run the tests with `python -m pytest`. Set `P11_TEST_DATABASE_URL` to a
+disposable PostgreSQL database with permission to create schemas and
+`btree_gist` to include the concurrency and rollback tests.
 
 ## Kutilgan demo
 

@@ -38,6 +38,12 @@ paths:
   /reservations:
     post:
       summary: Book a room
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Send the same key and booking fields on every retry of the same booking.
+          schema: {type: string}
       requestBody:
         required: true
         content:
@@ -52,9 +58,29 @@ paths:
                 checkIn: {type: string, format: date}
                 checkOut: {type: string, format: date}
       responses:
-        '201': {description: Reservation accepted}
+        '201':
+          description: Reservation accepted or original response replayed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reservationId, status]
+                properties:
+                  reservationId: {type: string}
+                  status: {type: string, enum: [Confirmed]}
         '400': {description: Invalid request or dates}
         '409': {description: Room unavailable}
+        '422':
+          description: Idempotency key already used for different booking fields
+          content:
+            application/problem+json:
+              schema:
+                type: object
+                required: [title, status, detail]
+                properties:
+                  title: {type: string, enum: [IdempotencyKeyReused]}
+                  status: {type: integer, enum: [422]}
+                  detail: {type: string}
   /reservations/{reservation_id}:
     delete:
       summary: Cancel a reservation

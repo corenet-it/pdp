@@ -40,3 +40,11 @@ SELECT setval(
 
 INSERT INTO rooms (number, type) VALUES ('R7', 'Standard'), ('R8', 'Deluxe')
 ON CONFLICT (number) DO NOTHING;
+
+-- P11: a successful keyed POST stores its original reservation ID.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key text PRIMARY KEY,
+    request_hash text NOT NULL,
+    reservation_id text REFERENCES reservations(id),
+    created_at timestamptz NOT NULL DEFAULT now()
+);

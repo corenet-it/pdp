@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, replace
+from typing import Callable, Protocol
 
 from hotel_booking.notifications import Confirmation, NotificationSender
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
@@ -41,9 +41,21 @@ class BookingResult:
     outcome: str
     reservation_id: str | None = None
     notification_failed: bool = False
+    replayed: bool = False
 
     def __str__(self) -> str:
         return self.outcome if self.reservation_id is None else f"{self.outcome} {self.reservation_id}"
+
+
+class IdempotentReservationStore(ReservationStore, Protocol):
+    def reserve_once(
+        self,
+        key: str,
+        request_hash: str,
+        book: Callable[[ReservationStore], BookingResult],
+    ) -> BookingResult:
+        """Run the booking and commit its key together, or replay the saved result."""
+        ...
 
 
 class BookingService:
@@ -60,28 +72,57 @@ class BookingService:
         return [room for room in self.rooms if not self.store.has_overlap(room, stay)]
 
     def reserve(self, guest: Guest, room: Room, stay: DateRange) -> BookingResult:
+        result = self._save_booking(self.store, guest, room, stay)
+        return self._notify(result, guest, room, stay)
+
+    def reserve_once(
+        self,
+        store: IdempotentReservationStore,
+        key: str,
+        request_hash: str,
+        guest: Guest,
+        room: Room,
+        stay: DateRange,
+    ) -> BookingResult:
+        result = store.reserve_once(
+            key, request_hash,
+            lambda transaction: self._save_booking(transaction, guest, room, stay),
+        )
+        return self._notify(result, guest, room, stay)
+
+    def _save_booking(
+        self, store: ReservationStore, guest: Guest, room: Room, stay: DateRange,
+    ) -> BookingResult:
         if not stay.is_valid():
             return BookingResult("InvalidDates")
-        if self.store.has_overlap(room, stay):
+        if store.has_overlap(room, stay):
             return BookingResult("Unavailable")
 
         time.sleep(self.slow_step_seconds)  # 0 normally; the race demo makes this step slow
 
-        reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
+        reservation = Reservation(store.next_reservation_id(), guest, room, stay)
         try:
-            self.store.save(reservation)
+            store.save(reservation)
         except OverlapRejected:
             # Another request saved after the pre-check. Give the guest the
             # same result as an overlap found by the pre-check.
             return BookingResult("Unavailable")
+        return BookingResult("Accepted", reservation.id)
+
+    def _notify(
+        self, result: BookingResult, guest: Guest, room: Room, stay: DateRange,
+    ) -> BookingResult:
+        if result.reservation_id is None or result.replayed:
+            return result
         try:
             # Notifications gets its own message: the five fields it needs, not the Reservation.
             self.notifications.send_confirmation(
-                Confirmation(reservation.id, guest.email, room.number, stay.check_in, stay.check_out))
+                Confirmation(result.reservation_id, guest.email, room.number,
+                             stay.check_in, stay.check_out))
         except Exception:
             # R6: the booking is already saved, so a failed message must not undo or hide it.
-            return BookingResult("Accepted", reservation.id, notification_failed=True)
-        return BookingResult("Accepted", reservation.id)
+            return replace(result, notification_failed=True)
+        return result
 
     def cancel(self, reservation_id: str) -> bool:
         cancel = getattr(self.store, "cancel", None)

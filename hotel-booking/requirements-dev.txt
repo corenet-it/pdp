@@ -2,4 +2,5 @@
 # P06 architecture checks (tested with Python 3.11):
 import-linter==2.15
 httpx2>=2.0,<3.0
+pytest>=8,<10
 -r requirements.txt

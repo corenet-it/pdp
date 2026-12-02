@@ -2,15 +2,31 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import AbstractContextManager, nullcontext
 from datetime import date
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from hotel_booking.reservations.booking import OverlapRejected
+from hotel_booking.reservations.booking import (
+    BookingResult,
+    OverlapRejected,
+    ReservationStore,
+)
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation, ReservationStatus
 from hotel_booking.rooms import Room
 
+if TYPE_CHECKING:
+    from psycopg import Connection
+
 
 NO_OVERLAP_CONSTRAINT = "reservations_no_overlap"
+
+
+def _replay(
+    stored_hash: str, reservation_id: str, request_hash: str,
+) -> BookingResult:
+    if stored_hash != request_hash:
+        return BookingResult("IdempotencyKeyReused")
+    return BookingResult("Accepted", reservation_id, replayed=True)
 
 
 class InMemoryReservationStore:
@@ -20,6 +36,21 @@ class InMemoryReservationStore:
         self._rows: list[Reservation] = []
         self._next_id = 101
         self._lock = threading.Lock()
+        self._key_lock = threading.Lock()
+        self._keys: dict[str, tuple[str, str]] = {}
+
+    def reserve_once(
+        self, key: str, request_hash: str,
+        book: Callable[[ReservationStore], BookingResult],
+    ) -> BookingResult:
+        with self._key_lock:
+            if key in self._keys:
+                stored_hash, reservation_id = self._keys[key]
+                return _replay(stored_hash, reservation_id, request_hash)
+            result = book(self)
+            if result.reservation_id is not None:
+                self._keys[key] = (request_hash, result.reservation_id)
+            return result
 
     def count(self) -> int:
         return len(self._rows)
@@ -51,14 +82,75 @@ class InMemoryReservationStore:
 
 
 class PostgresReservationStore:
-    def __init__(self, dsn: str | None = None, on_query: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self, dsn: str | None = None, on_query: Callable[[], None] | None = None,
+        *, _transaction_connection: Connection | None = None,
+    ) -> None:
         self.dsn = dsn or os.getenv("DATABASE_URL", "postgresql://hotel:hotel@localhost:5432/hotel")
         self.on_query = on_query or (lambda: None)
+        self._transaction_connection = _transaction_connection
 
-    def _connect(self):
+    def _connect(self) -> Connection:
         import psycopg
 
         return psycopg.connect(self.dsn)
+
+    def _booking_connection(self) -> AbstractContextManager[Connection]:
+        if self._transaction_connection is not None:
+            return nullcontext(self._transaction_connection)
+        return self._connect()
+
+    def reserve_once(
+        self, key: str, request_hash: str,
+        book: Callable[[ReservationStore], BookingResult],
+    ) -> BookingResult:
+        from psycopg import errors
+
+        try:
+            return self._reserve_once(key, request_hash, book)
+        except errors.DeadlockDetected:
+            # PostgreSQL aborted the transaction. The whole booking can run again.
+            return self._reserve_once(key, request_hash, book)
+
+    def _reserve_once(
+        self, key: str, request_hash: str,
+        book: Callable[[ReservationStore], BookingResult],
+    ) -> BookingResult:
+        from psycopg import IsolationLevel
+
+        with self._connect() as connection:
+            connection.isolation_level = IsolationLevel.READ_COMMITTED
+            self.on_query()
+            claimed = connection.execute(
+                "INSERT INTO idempotency_keys (key, request_hash) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO NOTHING RETURNING key",
+                (key, request_hash),
+            ).fetchone()
+            if claimed is None:
+                # Under READ COMMITTED this statement sees the winning commit,
+                # including when the INSERT had to wait for it.
+                self.on_query()
+                stored = connection.execute(
+                    "SELECT request_hash, reservation_id FROM idempotency_keys WHERE key=%s",
+                    (key,),
+                ).fetchone()
+                if stored is None or stored[1] is None:
+                    raise RuntimeError("Committed idempotency key has no reservation")
+                return _replay(stored[0], stored[1], request_hash)
+
+            transaction_store = PostgresReservationStore(
+                self.dsn, self.on_query, _transaction_connection=connection,
+            )
+            result = book(transaction_store)
+            self.on_query()
+            if result.reservation_id is None:
+                connection.execute("DELETE FROM idempotency_keys WHERE key=%s", (key,))
+            else:
+                connection.execute(
+                    "UPDATE idempotency_keys SET reservation_id=%s WHERE key=%s",
+                    (result.reservation_id, key),
+                )
+            return result
 
     def count(self) -> int:
         with self._connect() as connection:
@@ -66,7 +158,7 @@ class PostgresReservationStore:
             return connection.execute("SELECT count(*) FROM reservations").fetchone()[0]
 
     def has_overlap(self, room: Room, stay: DateRange) -> bool:
-        with self._connect() as connection:
+        with self._booking_connection() as connection:
             self.on_query()
             return connection.execute(
                 "SELECT EXISTS (SELECT 1 FROM reservations WHERE room_number=%s "
@@ -75,16 +167,17 @@ class PostgresReservationStore:
             ).fetchone()[0]
 
     def next_reservation_id(self) -> str:
-        with self._connect() as connection:
+        with self._booking_connection() as connection:
             self.on_query()
             value = connection.execute("SELECT nextval('reservation_ids')").fetchone()[0]
             return f"R{value}"
 
     def save(self, reservation: Reservation) -> None:
-        import psycopg
+        from psycopg import errors
 
         try:
-            with self._connect() as connection:
+            # A savepoint keeps the key transaction usable after an overlap.
+            with self._booking_connection() as connection, connection.transaction():
                 self.on_query()
                 connection.execute(
                     "INSERT INTO reservations "
@@ -100,7 +193,7 @@ class PostgresReservationStore:
                         reservation.status.value,
                     ),
                 )
-        except psycopg.errors.ExclusionViolation as error:
+        except errors.ExclusionViolation as error:
             # SQLSTATE 23P01 can describe any exclusion constraint. Only map
             # the named booking rule; every other database error remains real.
             if error.diag.constraint_name == NO_OVERLAP_CONSTRAINT:
