@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Hotel Booking API
-  version: 1.0.0
+  version: 1.4.0
 servers:
   - url: http://localhost:5080
 paths:
@@ -27,13 +27,19 @@ paths:
   /rooms:
     get:
       summary: Search available rooms
+      description: Redis answers cache hits. On a miss, the read uses the database selected by the recent-write cookie.
       parameters:
         - {name: checkIn, in: query, required: true, schema: {type: string, format: date}}
         - {name: checkOut, in: query, required: true, schema: {type: string, format: date}}
         - {name: limit, in: query, schema: {type: integer, default: 20, minimum: 1, maximum: 100}}
         - {name: after, in: query, schema: {type: string}}
+        - $ref: '#/components/parameters/RecentWrite'
       responses:
-        '200': {description: Available rooms}
+        '200':
+          description: Available rooms
+          headers:
+            Hotel-Read-From:
+              $ref: '#/components/headers/ReadFrom'
         '400': {description: Invalid dates or query}
   /reservations:
     post:
@@ -60,6 +66,9 @@ paths:
       responses:
         '201':
           description: Reservation accepted or original response replayed
+          headers:
+            Set-Cookie:
+              $ref: '#/components/headers/RecentWriteCookie'
           content:
             application/json:
               schema:
@@ -82,10 +91,70 @@ paths:
                   status: {type: integer, enum: [422]}
                   detail: {type: string}
   /reservations/{reservation_id}:
+    parameters:
+      - {name: reservation_id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getReservation
+      summary: Read one reservation
+      description: Recent writers read the primary. Other clients read the replica, with primary fallback on replica errors.
+      parameters:
+        - $ref: '#/components/parameters/RecentWrite'
+      responses:
+        '200':
+          description: The reservation, confirmed or cancelled
+          headers:
+            Hotel-Read-From:
+              $ref: '#/components/headers/ReadFrom'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationDetails'
+        '404':
+          description: The reservation is absent from the database that answered
+          headers:
+            Hotel-Read-From:
+              $ref: '#/components/headers/ReadFrom'
+          content:
+            application/problem+json:
+              schema:
+                type: object
+                required: [title, status, detail]
+                properties:
+                  title: {type: string, enum: [NotFound]}
+                  status: {type: integer, enum: [404]}
+                  detail: {type: string}
     delete:
       summary: Cancel a reservation
-      parameters:
-        - {name: reservation_id, in: path, required: true, schema: {type: string}}
       responses:
-        '204': {description: Cancelled}
+        '204':
+          description: Cancelled
+          headers:
+            Set-Cookie:
+              $ref: '#/components/headers/RecentWriteCookie'
         '404': {description: Reservation not found}
+components:
+  parameters:
+    RecentWrite:
+      name: hotel-wrote-at
+      in: cookie
+      description: Recent write timestamp set by the API. Defaults to a five-second primary-read window.
+      schema: {type: string}
+  headers:
+    ReadFrom:
+      description: The database that answered. Omitted when Redis serves the response.
+      schema: {type: string, enum: [primary, replica]}
+    RecentWriteCookie:
+      description: Sets hotel-wrote-at for the primary-read window after a successful write.
+      schema:
+        type: string
+        example: 'hotel-wrote-at=1795759482546; HttpOnly; Max-Age=5; Path=/; SameSite=lax'
+  schemas:
+    ReservationDetails:
+      type: object
+      required: [id, room, checkIn, checkOut, status]
+      properties:
+        id: {type: string}
+        room: {type: string}
+        checkIn: {type: string, format: date}
+        checkOut: {type: string, format: date}
+        status: {type: string, enum: [Confirmed, Cancelled]}

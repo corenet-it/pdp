@@ -1,6 +1,6 @@
-# Hotel booking · P03–P11
+# Hotel booking · P03–P12
 
-P03–P11 materiallari asosida yig‘ilgan yakuniy Python loyihasi.
+P03–P12 materiallari asosida yig‘ilgan yakuniy Python loyihasi.
 Barcha joriy kod va hujjatlar shu papkada. Ishga tushirish uchun boshqa dars
 papkalariga murojaat qilinmaydi. Python 3.11 yoki yangiroq versiya kerak.
 
@@ -174,6 +174,32 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U hotel -d hotel < db/p11-mig
 Run the tests with `python -m pytest`. Set `P11_TEST_DATABASE_URL` to a
 disposable PostgreSQL database with permission to create schemas and
 `btree_gist` to include the concurrency and rollback tests.
+
+## P12 · Read replica
+
+Start or upgrade a P11 stack with `docker compose up -d --build --wait`.
+The primary stays on port 5432. The PostgreSQL 18 standby is exposed on
+port 5433 and takes its first backup from the existing primary. The
+bootstrap creates the replication slot automatically for an existing
+volume. Keep the volume when upgrading, and apply the P11 migration above
+first if the database still has a pre-P11 schema.
+
+```sh
+docker compose exec db psql -U hotel -d hotel \
+  -c "SELECT application_name, state, sync_state FROM pg_stat_replication;"
+docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_is_in_recovery();"
+```
+
+`GET /reservations/{reservation_id}` returns booking details. Database-backed
+GET responses report their source in `Hotel-Read-From`. A successful
+booking or cancellation sets the `hotel-wrote-at` cookie so the same client
+reads the primary for five seconds by default. Adjust the window with
+`HOTEL_READ_YOUR_WRITES_SECONDS`. Local API processes use the database URL
+with `HOTEL_REPLICA_PORT` substituted, or the full `REPLICA_DATABASE_URL`
+when supplied.
+
+[API contract](docs/openapi.yaml) · [Lag and outage experiments](docs/replica-lag.md)
+· [ADR-006](docs/adr-006-read-replica.md)
 
 ## Kutilgan demo
 

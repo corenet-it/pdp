@@ -1,4 +1,4 @@
-"""P10 - Hotel booking with queued confirmation emails.
+"""Hotel booking API and console demos.
 
 python main.py          -> API on HOTEL_PORT (or PORT), default 5080
 python main.py --demo   -> the in-memory console demo
@@ -85,6 +85,7 @@ if __name__ == "__main__":
         run_race()
     else:
         from dotenv import load_dotenv
+        from psycopg.conninfo import make_conninfo
         import uvicorn
         from hotel_booking.api import ApiStats, create_app
         from hotel_booking.api_cache import RedisAvailabilityCache
@@ -95,13 +96,28 @@ if __name__ == "__main__":
         stats = ApiStats()
         catalog = PostgresRoomCatalog(on_query=stats.database_query)
         store = PostgresReservationStore(on_query=stats.database_query)
+        replica_dsn = os.getenv("REPLICA_DATABASE_URL") or make_conninfo(
+            store.dsn, port=os.getenv("HOTEL_REPLICA_PORT", "5433"), connect_timeout=2,
+        )
+        replica = PostgresReservationStore(replica_dsn, on_query=stats.database_query)
         cache = None
         if os.getenv("CACHE_ENABLED", "true").lower() not in {"0", "false", "no"}:
             cache = RedisAvailabilityCache.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
         slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
         capacity = os.getenv("NOTIFICATION_CAPACITY", "8")
-        uvicorn.run(create_app(catalog, store, cache, stats, slow_step,
-                               notification_capacity=None if capacity == "sync" else int(capacity),
-                               email_delay=float(os.getenv("EMAIL_DELAY_SECONDS", "1"))),
-                    host=os.getenv("HOST", "0.0.0.0"),
-                    port=int(os.getenv("HOTEL_PORT", os.getenv("PORT", "5080"))))
+        app = create_app(
+            catalog,
+            store,
+            cache,
+            stats,
+            slow_step,
+            notification_capacity=None if capacity == "sync" else int(capacity),
+            email_delay=float(os.getenv("EMAIL_DELAY_SECONDS", "1")),
+            replica_store=replica,
+            read_window_seconds=int(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5")),
+        )
+        uvicorn.run(
+            app,
+            host=os.getenv("HOST", "0.0.0.0"),
+            port=int(os.getenv("HOTEL_PORT", os.getenv("PORT", "5080"))),
+        )

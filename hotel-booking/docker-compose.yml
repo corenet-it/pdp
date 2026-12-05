@@ -6,6 +6,8 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql://hotel:hotel@db:5432/hotel
+      REPLICA_DATABASE_URL: postgresql://hotel:hotel@replica:5432/hotel?connect_timeout=2
+      HOTEL_READ_YOUR_WRITES_SECONDS: ${HOTEL_READ_YOUR_WRITES_SECONDS:-5}
       REDIS_URL: redis://cache:6379/0
       CACHE_ENABLED: ${CACHE_ENABLED:-true}
       HOTEL_SLOW_STEP: ${HOTEL_SLOW_STEP:-0}
@@ -22,6 +24,7 @@ services:
         condition: service_healthy
   db:
     image: postgres:18
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf", "-c", "max_slot_wal_keep_size=1GB"]
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -31,11 +34,33 @@ services:
     volumes:
       - hotel_data:/var/lib/postgresql
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./db/p12-replication.sql:/docker-entrypoint-initdb.d/p12-replication.sql:ro
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hotel -d hotel"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hotel", "-d", "hotel"]
       interval: 5s
       timeout: 5s
       retries: 10
+  replica:
+    image: postgres:18
+    entrypoint: ["bash", "/etc/postgresql/start-replica.sh"]
+    environment:
+      PGPASSWORD: hotel
+      PGAPPNAME: replica
+    ports:
+      - "${HOTEL_REPLICA_PORT:-5433}:5432"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - replica_data:/var/lib/postgresql
+      - ./db/start-replica.sh:/etc/postgresql/start-replica.sh:ro
+      - ./db/p12-replication.sql:/etc/postgresql/p12-replication.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'test "$$(psql -AtX -U hotel -d hotel -c "SELECT pg_is_in_recovery()")" = t']
+      interval: 2s
+      timeout: 5s
+      retries: 60
   cache:
     image: redis:8-alpine
     ports:
@@ -47,3 +72,4 @@ services:
       retries: 10
 volumes:
   hotel_data:
+  replica_data:

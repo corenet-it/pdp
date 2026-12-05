@@ -90,15 +90,20 @@ class PostgresReservationStore:
         self.on_query = on_query or (lambda: None)
         self._transaction_connection = _transaction_connection
 
-    def _connect(self) -> Connection:
+    def _connect(self, *, autocommit: bool = False) -> Connection:
         import psycopg
 
-        return psycopg.connect(self.dsn)
+        return psycopg.connect(self.dsn, autocommit=autocommit)
 
     def _booking_connection(self) -> AbstractContextManager[Connection]:
         if self._transaction_connection is not None:
             return nullcontext(self._transaction_connection)
         return self._connect()
+
+    def _read_connection(self) -> AbstractContextManager[Connection]:
+        if self._transaction_connection is not None:
+            return nullcontext(self._transaction_connection)
+        return self._connect(autocommit=True)
 
     def reserve_once(
         self, key: str, request_hash: str,
@@ -158,7 +163,7 @@ class PostgresReservationStore:
             return connection.execute("SELECT count(*) FROM reservations").fetchone()[0]
 
     def has_overlap(self, room: Room, stay: DateRange) -> bool:
-        with self._booking_connection() as connection:
+        with self._read_connection() as connection:
             self.on_query()
             return connection.execute(
                 "SELECT EXISTS (SELECT 1 FROM reservations WHERE room_number=%s "
@@ -203,7 +208,7 @@ class PostgresReservationStore:
             raise
 
     def find(self, reservation_id: str) -> Reservation | None:
-        with self._connect() as connection:
+        with self._read_connection() as connection:
             self.on_query()
             row = connection.execute(
                 "SELECT id, guest_name, guest_email, room_number, check_in, check_out, "

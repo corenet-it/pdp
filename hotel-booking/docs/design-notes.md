@@ -250,3 +250,16 @@ plus one delivery in progress. See [the measured burst](queue-trace.md) and
 - Rollback check. A failure after inserting the reservation but before
   committing leaves the key available to a later attempt. The database
   tests cover fresh initialization and migration from the P10 schema.
+
+# P12 design notes
+
+A paused replica returned 404 for a reservation already committed on the
+primary because its WAL replay had yet to apply the insert. With the
+five-second cookie, the booking browser received 200 from the primary while
+a cookie-free request still received 404 from the replica. Once replay
+resumed, the replica returned 200.
+
+The replica bootstrap keeps the existing primary volume. The slot lives in
+`db/p12-replication.sql` so a fresh Docker database creates it at initialization
+and a standby can provision it on a P11 primary on first start. This also
+keeps replication setup independent of the schema used by the tests.

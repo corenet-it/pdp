@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -14,6 +15,12 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import (
+    COOKIE_NAME,
+    READ_FROM_HEADER,
+    ReadYourWrites,
+    read_from_store,
+)
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
@@ -21,6 +28,7 @@ from hotel_booking.reservations import (
     DateRange,
     Guest,
     IdempotentReservationStore,
+    ReservationStore,
 )
 from hotel_booking.rooms import RoomCatalog
 
@@ -56,12 +64,25 @@ class ApiStats:
             }
 
 
-def create_app(catalog: RoomCatalog, store: IdempotentReservationStore,
-               cache: AvailabilityCache | None = None,
-               stats: ApiStats | None = None, slow_step_seconds: float = 0, *,
-               notification_capacity: int | None = None, email_delay: float = 0) -> FastAPI:
+def create_app(
+    catalog: RoomCatalog,
+    store: IdempotentReservationStore,
+    cache: AvailabilityCache | None = None,
+    stats: ApiStats | None = None,
+    slow_step_seconds: float = 0,
+    *,
+    notification_capacity: int | None = None,
+    email_delay: float = 0,
+    replica_store: ReservationStore | None = None,
+    read_window_seconds: int = 5,
+    read_clock: Callable[[], datetime] | None = None,
+) -> FastAPI:
     email = EmailNotificationSender(email_delay)
     queue = None
+    own_writes = ReadYourWrites(
+        read_clock if read_clock is not None else lambda: datetime.now(timezone.utc),
+        read_window_seconds,
+    )
 
     @asynccontextmanager
     async def lifespan(app):
@@ -74,12 +95,17 @@ def create_app(catalog: RoomCatalog, store: IdempotentReservationStore,
             if queue is not None:
                 await run_in_threadpool(queue.close)
 
-    app = FastAPI(lifespan=lifespan, title="Hotel Booking API", version="1.0.0", openapi_url="/openapi.json", docs_url="/docs")
+    app = FastAPI(lifespan=lifespan, title="Hotel Booking API", version="1.4.0")
     app_stats = stats or ApiStats()
     rooms = catalog.all()
 
-    def service() -> BookingService:
-        return BookingService(rooms, store, queue or email, slow_step_seconds)
+    def service(source: ReservationStore = store) -> BookingService:
+        return BookingService(rooms, source, queue or email, slow_step_seconds)
+
+    def selected_replica(request: Request) -> ReservationStore | None:
+        if own_writes.prefers_primary(request.cookies.get(COOKIE_NAME)):
+            return None
+        return replica_store
 
     @app.get("/openapi.yaml", include_in_schema=False)
     def openapi_yaml():
@@ -91,7 +117,10 @@ def create_app(catalog: RoomCatalog, store: IdempotentReservationStore,
         return {**app_stats.snapshot(), **asdict(counts)}
 
     @app.get("/rooms")
-    def search(checkIn: date, checkOut: date, limit: int = Query(20, ge=1, le=100), after: str = ""):
+    def search(
+        request: Request, response: Response, checkIn: date, checkOut: date,
+        limit: int = Query(20, ge=1, le=100), after: str = "",
+    ):
         stay = DateRange(checkIn, checkOut)
         if not stay.is_valid():
             return JSONResponse({"error": "checkOut must be after checkIn"}, status_code=400)
@@ -102,7 +131,11 @@ def create_app(catalog: RoomCatalog, store: IdempotentReservationStore,
         else:
             if cache is not None:
                 app_stats.cache_miss()
-            available = service().find_free_rooms(stay)
+            available, source = read_from_store(
+                lambda reader: service(reader).find_free_rooms(stay),
+                store, selected_replica(request),
+            )
+            response.headers[READ_FROM_HEADER] = source
             if cache is not None:
                 cache.put(checkIn, checkOut, lookup.version if lookup is not None else None, available)
         return {"rooms": [{"number": room.number, "type": room.type} for room in available if room.number > after][:limit]}
@@ -149,9 +182,41 @@ def create_app(catalog: RoomCatalog, store: IdempotentReservationStore,
             )
         if cache is not None and not result.replayed:
             cache.invalidate()
-        return JSONResponse(
+        response = JSONResponse(
             {"reservationId": result.reservation_id, "status": "Confirmed"},
             status_code=201,
+        )
+        own_writes.remember(response)
+        return response
+
+    @app.get("/reservations/{reservation_id}", operation_id="getReservation")
+    def read_reservation(request: Request, reservation_id: str) -> JSONResponse:
+        reservation, source = read_from_store(
+            lambda reader: service(reader).find_reservation(reservation_id),
+            store,
+            selected_replica(request),
+        )
+        headers = {READ_FROM_HEADER: source}
+        if reservation is None:
+            return JSONResponse(
+                {
+                    "title": "NotFound",
+                    "status": 404,
+                    "detail": f"There is no reservation {reservation_id}.",
+                },
+                status_code=404,
+                headers=headers,
+                media_type="application/problem+json",
+            )
+        return JSONResponse(
+            {
+                "id": reservation.id,
+                "room": reservation.room.number,
+                "checkIn": reservation.stay.check_in.isoformat(),
+                "checkOut": reservation.stay.check_out.isoformat(),
+                "status": reservation.status.value,
+            },
+            headers=headers,
         )
 
     @app.delete("/reservations/{reservation_id}", status_code=204)
@@ -160,6 +225,8 @@ def create_app(catalog: RoomCatalog, store: IdempotentReservationStore,
             return JSONResponse({"error": "NotFound"}, status_code=404)
         if cache is not None:
             cache.invalidate()
-        return Response(status_code=204)
+        response = Response(status_code=204)
+        own_writes.remember(response)
+        return response
 
     return app
