@@ -6,6 +6,7 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql://hotel:hotel@db:5432/hotel
+      PAYMENTS_DATABASE_URL: postgresql://hotel:hotel@payments:5432/payments?connect_timeout=2
       REPLICA_DATABASE_URL: postgresql://hotel:hotel@replica:5432/hotel?connect_timeout=2
       HOTEL_READ_YOUR_WRITES_SECONDS: ${HOTEL_READ_YOUR_WRITES_SECONDS:-5}
       REDIS_URL: redis://cache:6379/0
@@ -24,7 +25,7 @@ services:
         condition: service_healthy
   db:
     image: postgres:18
-    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf", "-c", "max_slot_wal_keep_size=1GB"]
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf", "-c", "max_slot_wal_keep_size=1GB", "-c", "max_prepared_transactions=32"]
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -35,6 +36,7 @@ services:
       - hotel_data:/var/lib/postgresql
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - ./db/p12-replication.sql:/docker-entrypoint-initdb.d/p12-replication.sql:ro
+      - ./db/p12b-migration.sql:/docker-entrypoint-initdb.d/p12b-migration.sql:ro
       - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hotel", "-d", "hotel"]
@@ -44,6 +46,7 @@ services:
   replica:
     image: postgres:18
     entrypoint: ["bash", "/etc/postgresql/start-replica.sh"]
+    command: ["postgres", "-c", "max_prepared_transactions=32"]
     environment:
       PGPASSWORD: hotel
       PGAPPNAME: replica
@@ -61,6 +64,23 @@ services:
       interval: 2s
       timeout: 5s
       retries: 60
+  payments:
+    image: postgres:18
+    command: ["postgres", "-c", "max_prepared_transactions=32"]
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel
+    ports:
+      - "${HOTEL_PAYMENTS_PORT:-5434}:5432"
+    volumes:
+      - payments_data:/var/lib/postgresql
+      - ./db/payments.sql:/docker-entrypoint-initdb.d/payments.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hotel", "-d", "payments"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
   cache:
     image: redis:8-alpine
     ports:
@@ -73,3 +93,4 @@ services:
 volumes:
   hotel_data:
   replica_data:
+  payments_data:

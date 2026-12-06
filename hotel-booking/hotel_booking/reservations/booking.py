@@ -18,6 +18,10 @@ class OverlapRejected(Exception):
     """
 
 
+class BookingUnavailable(Exception):
+    """The booking could not be confirmed by the database coordinator."""
+
+
 class ReservationStore(Protocol):
     """What BookingService needs from storage. Today a list in memory; from P07 a database."""
 
@@ -58,15 +62,28 @@ class IdempotentReservationStore(ReservationStore, Protocol):
         ...
 
 
+class BookingCoordinator(Protocol):
+    def commit_booking(
+        self,
+        stay: DateRange,
+        book: Callable[[ReservationStore], BookingResult],
+        *,
+        key: str | None = None,
+        request_hash: str | None = None,
+    ) -> BookingResult: ...
+
+
 class BookingService:
     """Owns the booking rule. Uses only the public contracts of Rooms and Notifications."""
 
     def __init__(self, rooms: list[Room], store: ReservationStore, notifications: NotificationSender,
-                 slow_step_seconds: float = 0) -> None:
+                 slow_step_seconds: float = 0, *,
+                 coordinator: BookingCoordinator | None = None) -> None:
         self.rooms = rooms
         self.store = store
         self.notifications = notifications
         self.slow_step_seconds = slow_step_seconds
+        self.coordinator = coordinator
 
     def find_free_rooms(self, stay: DateRange) -> list[Room]:
         return [room for room in self.rooms if not self.store.has_overlap(room, stay)]
@@ -75,7 +92,12 @@ class BookingService:
         return self.store.find(reservation_id)
 
     def reserve(self, guest: Guest, room: Room, stay: DateRange) -> BookingResult:
-        result = self._save_booking(self.store, guest, room, stay)
+        if self.coordinator is None:
+            result = self._save_booking(self.store, guest, room, stay)
+        else:
+            result = self.coordinator.commit_booking(
+                stay, lambda transaction: self._save_booking(transaction, guest, room, stay),
+            )
         return self._notify(result, guest, room, stay)
 
     def reserve_once(
@@ -87,10 +109,13 @@ class BookingService:
         room: Room,
         stay: DateRange,
     ) -> BookingResult:
-        result = store.reserve_once(
-            key, request_hash,
-            lambda transaction: self._save_booking(transaction, guest, room, stay),
-        )
+        def book(transaction: ReservationStore) -> BookingResult:
+            return self._save_booking(transaction, guest, room, stay)
+
+        if self.coordinator is None:
+            result = store.reserve_once(key, request_hash, book)
+        else:
+            result = self.coordinator.commit_booking(stay, book, key=key, request_hash=request_hash)
         return self._notify(result, guest, room, stay)
 
     def _save_booking(

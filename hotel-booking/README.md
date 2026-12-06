@@ -201,6 +201,28 @@ when supplied.
 [API contract](docs/openapi.yaml) · [Lag and outage experiments](docs/replica-lag.md)
 · [ADR-006](docs/adr-006-read-replica.md)
 
+## P12b · Bookings and deposits
+
+The API records a simulated EUR 120 deposit per night in a separate
+PostgreSQL database. The payments database listens on port 5434 by default.
+A standalone API uses `PAYMENTS_DATABASE_URL` to reach it.
+
+For an existing P12 volume, apply the journal migration before rebuilding
+the API. A fresh primary runs it during initialization.
+
+```sh
+docker compose up -d --wait db
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U hotel -d hotel < db/p12b-migration.sql
+docker compose up -d --build --wait
+```
+
+Run P12b integration tests by pointing `P12B_TEST_HOTEL_URL` and
+`P12B_TEST_PAYMENTS_URL` at two disposable PostgreSQL instances with
+prepared transactions enabled, then running `python -m pytest`.
+
+[Crash and recovery lab](docs/two-databases.md) · [Commit cost](docs/two-phase-cost.md)
+· [ADR-007](docs/adr-007-two-phase-commit.md)
+
 ## Kutilgan demo
 
 ```text

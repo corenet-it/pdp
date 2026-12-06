@@ -44,6 +44,7 @@ paths:
   /reservations:
     post:
       summary: Book a room
+      description: Confirms a reservation and its simulated deposit of EUR 120 per night.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -90,6 +91,15 @@ paths:
                   title: {type: string, enum: [IdempotencyKeyReused]}
                   status: {type: integer, enum: [422]}
                   detail: {type: string}
+        '503':
+          description: The server could not confirm the booking and deposit. A recorded decision may still need recovery. Retry with the original idempotency key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: {type: string, enum: [BookingConfirmationUnavailable]}
   /reservations/{reservation_id}:
     parameters:
       - {name: reservation_id, in: path, required: true, schema: {type: string}}

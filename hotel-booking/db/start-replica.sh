@@ -15,4 +15,4 @@ if [[ ! -s "$PGDATA/PG_VERSION" ]]; then
     mv -T "$backup_dir" "$PGDATA"
 fi
 
-exec docker-entrypoint.sh postgres
+exec docker-entrypoint.sh "$@"

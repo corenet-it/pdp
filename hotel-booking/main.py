@@ -91,6 +91,7 @@ if __name__ == "__main__":
         from hotel_booking.api_cache import RedisAvailabilityCache
         from hotel_booking.reservations.internal import PostgresReservationStore
         from hotel_booking.rooms.internal import PostgresRoomCatalog
+        from hotel_booking.two_phase import TwoPhaseBooking, payments_database_url
 
         load_dotenv()
         stats = ApiStats()
@@ -115,6 +116,7 @@ if __name__ == "__main__":
             email_delay=float(os.getenv("EMAIL_DELAY_SECONDS", "1")),
             replica_store=replica,
             read_window_seconds=int(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5")),
+            coordinator=TwoPhaseBooking(store, payments_database_url()),
         )
         uvicorn.run(
             app,

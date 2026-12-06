@@ -125,37 +125,52 @@ class PostgresReservationStore:
 
         with self._connect() as connection:
             connection.isolation_level = IsolationLevel.READ_COMMITTED
-            self.on_query()
-            claimed = connection.execute(
-                "INSERT INTO idempotency_keys (key, request_hash) VALUES (%s, %s) "
-                "ON CONFLICT (key) DO NOTHING RETURNING key",
-                (key, request_hash),
-            ).fetchone()
-            if claimed is None:
-                # Under READ COMMITTED this statement sees the winning commit,
-                # including when the INSERT had to wait for it.
-                self.on_query()
-                stored = connection.execute(
-                    "SELECT request_hash, reservation_id FROM idempotency_keys WHERE key=%s",
-                    (key,),
-                ).fetchone()
-                if stored is None or stored[1] is None:
-                    raise RuntimeError("Committed idempotency key has no reservation")
-                return _replay(stored[0], stored[1], request_hash)
+            return self.book_in_transaction(connection, book, key=key, request_hash=request_hash)
 
-            transaction_store = PostgresReservationStore(
-                self.dsn, self.on_query, _transaction_connection=connection,
-            )
-            result = book(transaction_store)
+    def book_in_transaction(
+        self,
+        connection: Connection,
+        book: Callable[[ReservationStore], BookingResult],
+        *,
+        key: str | None = None,
+        request_hash: str | None = None,
+    ) -> BookingResult:
+        transaction_store = PostgresReservationStore(
+            self.dsn, self.on_query, _transaction_connection=connection,
+        )
+        if key is None:
+            return book(transaction_store)
+        if request_hash is None:
+            raise ValueError("A keyed booking requires a request hash")
+
+        self.on_query()
+        claimed = connection.execute(
+            "INSERT INTO idempotency_keys (key, request_hash) VALUES (%s, %s) "
+            "ON CONFLICT (key) DO NOTHING RETURNING key",
+            (key, request_hash),
+        ).fetchone()
+        if claimed is None:
+            # Under READ COMMITTED this statement sees the winning commit,
+            # including when the INSERT had to wait for it.
             self.on_query()
-            if result.reservation_id is None:
-                connection.execute("DELETE FROM idempotency_keys WHERE key=%s", (key,))
-            else:
-                connection.execute(
-                    "UPDATE idempotency_keys SET reservation_id=%s WHERE key=%s",
-                    (result.reservation_id, key),
-                )
-            return result
+            stored = connection.execute(
+                "SELECT request_hash, reservation_id FROM idempotency_keys WHERE key=%s",
+                (key,),
+            ).fetchone()
+            if stored is None or stored[1] is None:
+                raise RuntimeError("Committed idempotency key has no reservation")
+            return _replay(stored[0], stored[1], request_hash)
+
+        result = book(transaction_store)
+        self.on_query()
+        if result.reservation_id is None:
+            connection.execute("DELETE FROM idempotency_keys WHERE key=%s", (key,))
+        else:
+            connection.execute(
+                "UPDATE idempotency_keys SET reservation_id=%s WHERE key=%s",
+                (result.reservation_id, key),
+            )
+        return result
 
     def count(self) -> int:
         with self._connect() as connection:

@@ -24,7 +24,9 @@ from hotel_booking.api_reads import (
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
+    BookingCoordinator,
     BookingService,
+    BookingUnavailable,
     DateRange,
     Guest,
     IdempotentReservationStore,
@@ -76,6 +78,7 @@ def create_app(
     replica_store: ReservationStore | None = None,
     read_window_seconds: int = 5,
     read_clock: Callable[[], datetime] | None = None,
+    coordinator: BookingCoordinator | None = None,
 ) -> FastAPI:
     email = EmailNotificationSender(email_delay)
     queue = None
@@ -100,7 +103,9 @@ def create_app(
     rooms = catalog.all()
 
     def service(source: ReservationStore = store) -> BookingService:
-        return BookingService(rooms, source, queue or email, slow_step_seconds)
+        return BookingService(
+            rooms, source, queue or email, slow_step_seconds, coordinator=coordinator,
+        )
 
     def selected_replica(request: Request) -> ReservationStore | None:
         if own_writes.prefers_primary(request.cookies.get(COOKIE_NAME)):
@@ -142,8 +147,11 @@ def create_app(
 
     @app.post(
         "/reservations", status_code=201,
-        responses={422: {"description": "Idempotency key used for a different booking",
-                         "content": {"application/problem+json": {}}}},
+        responses={
+            422: {"description": "Idempotency key used for a different booking",
+                  "content": {"application/problem+json": {}}},
+            503: {"description": "Booking and deposit confirmation unavailable"},
+        },
     )
     async def book(
         request: Request,
@@ -162,14 +170,17 @@ def create_app(
         # pauses it). Run it outside the event loop so concurrent HTTP requests
         # can actually overlap.
         booking = service()
-        if idempotency_key is None:
-            result = await run_in_threadpool(booking.reserve, guest, room, stay)
-        else:
-            fields = tuple(body[field] for field in BOOKING_FIELDS)
-            request_hash = sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
-            result = await run_in_threadpool(
-                booking.reserve_once, store, idempotency_key, request_hash, guest, room, stay,
-            )
+        try:
+            if idempotency_key is None:
+                result = await run_in_threadpool(booking.reserve, guest, room, stay)
+            else:
+                fields = tuple(body[field] for field in BOOKING_FIELDS)
+                request_hash = sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+                result = await run_in_threadpool(
+                    booking.reserve_once, store, idempotency_key, request_hash, guest, room, stay,
+                )
+        except BookingUnavailable:
+            return JSONResponse({"error": "BookingConfirmationUnavailable"}, status_code=503)
         if result.outcome == "InvalidDates":
             return JSONResponse({"error": result.outcome}, status_code=400)
         if result.outcome == "Unavailable":
