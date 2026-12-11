@@ -18,6 +18,21 @@ Low-level design decides which classes the system needs, what data each class st
 - Methods: createBooking(), cancelBooking()
 - Interactions: checks room availability and creates or cancels bookings.
 
+## P03 UML and the booking race
+
+The [draw.io file](diagrams.drawio) contains the P03 pages **Use cases**,
+**Classes**, **Sequence - book**, **Sequence - cancel**, and **Activity - book**.
+These pages document the original in-memory design. The Python diagrams use
+`Guest` and `Reservation` for the roles called `User` and `Booking` in the
+initial sketches above.
+
+In the P03 race, Maya and Omar request R7 for overlapping stays. Both requests
+can see the room as free before either saves. Each then saves a Confirmed
+reservation, so both can receive Accepted for the same night. In that version,
+the count-based ID can also be duplicated if both requests read the same
+count before saving. The [P09 trace](interleaving.md) shows the interleaving and
+the fix. The current demo accepts only one request for the shared night.
+
 # P04 design notes
 
 These notes are reconstructed from the supplied P04 code; the original P03
